@@ -95992,12 +95992,13 @@ local function act(g,side,id,rev,action,source)
 		counter(g,side,source,false)
 		counter(g,side,state.last.to,true)
 	end
-	if state.winner then
-		finish(g,state.winner,"seven home")
-	else
+	if not state.winner then
 		g.botAt = now() + (if action == "roll" then 1.15 else .9)
-		for _, p in g.players do send(p) end
 	end
+	-- Show the exact winning exit too. Settle immediately; clients never
+	-- acknowledge animations and cannot hold up the table or the Cup.
+	for _, p in g.players do send(p) end
+	if state.winner then finish(g,state.winner,"seven home") end
 end
 
 -- A prompt requests seating, but only a replicated server Seat.Occupant
@@ -96223,6 +96224,7 @@ local Players = game:GetService("Players")
 local Shared = game:GetService("ReplicatedStorage")
 local GuiService = game:GetService("GuiService")
 local Prompts = game:GetService("ProximityPromptService")
+local RunService = game:GetService("RunService")
 local player = Players.LocalPlayer
 local remote = Shared:WaitForChild("UrEvent")
 local Rules = require(Shared:WaitForChild("Rules"))
@@ -96233,6 +96235,8 @@ local jade, pale, muted = rgb("52ebc1"),rgb("fff7e6"),rgb("b8cbdb")
 local colors = {ivory,coral}
 local state, selected, help, confirm, noticeUntil = {},nil,false,false,0
 local timer, banner, bottom
+local flight, drawFlight, recent, finale
+local pulses = {}
 local render
 local gui = Instance.new("ScreenGui")
 gui.Name, gui.ResetOnSpawn, gui.DisplayOrder = "RoyalUr",false,8
@@ -96250,6 +96254,7 @@ local function border(o,c,thick)
 	local stroke = Instance.new("UIStroke")
 	stroke.Color, stroke.Thickness, stroke.ApplyStrokeMode = c,thick,Enum.ApplyStrokeMode.Border
 	stroke.Parent = o
+	return stroke
 end
 
 local function box(parent,x,y,w,h,bg,button)
@@ -96355,8 +96360,8 @@ local function guide(w,h)
 	end)
 	local lines = {
 		"Walk to a seat. Tap the prompt at Training to meet the Oracle, or Duel to play a friend.",
-		"Both sides roll for first turn. High starts, ties repeat. Roll four dice, then tap a glowing piece and its target.",
-		"Start at IN. Follow the numbers 1–14. Jump freely; never stack. Land on a star to roll again.",
+		"High roll starts. Tap ROLL, then a mint-marked piece or IN. Tap GO, TAKE or OUT to move.",
+		"Follow 1–14. Jump freely; never stack. Stars give another roll. Tap your choice again to cancel.",
 		"On 5–12, land on a rival to send it back. Star 8 is safe. Zero or no move passes automatically.",
 		"Reach OUT (15) exactly with all seven to win. You have 45 seconds per action. Leaving forfeits.",
 		"Cup: stand on a gate platform Sat–Sun Pacific. Groups depart every 3 min with at least 2 players.",
@@ -96390,35 +96395,90 @@ local function standings(w,h)
 	text(f,9,height-35,width-18,31,"W / D / L   •   3 / 1 / 0 pts   •   8 min limit",muted,13)
 end
 
-local function info(g)
+local function spot(pos)
+	return if pos==0 then "IN" elseif pos==15 then "OUT" else tostring(pos)
+end
+
+local function takes(g,from)
+	local to = from + g.roll
+	return Rules.shared(to) and g.pieces[3-g.turn][to+1]>0
+end
+
+local function info(g,me,rival)
 	local last = g.last
 	if not last then
 		local a,b,ties = table.unpack(g.opening)
 		return "Opening  "..a.." : "..b..(if ties>0 then "  •  "..ties.." tied" else "")
 	end
-	if last.pass then return if last.sum==0 then "Zero  •  pass" else "Blocked  •  pass" end
-	if last.capture then return "Capture!" end
-	if last.to == 15 then return "Home!" end
-	if last.to and Rules.rosette(last.to) then return "Star  •  roll again" end
-	return if g.roll then "Roll  "..g.roll else last.from.."  →  "..last.to
+	local actor = if last.side==me then "You" else rival
+	if last.pass then return actor..(if last.sum==0 then " rolled 0" else " blocked").."  •  Pass" end
+	-- Keep the previous move readable through the next roll.
+	if not recent then return actor.." rolled "..last.sum end
+	local mine = recent.side==me
+	local route = (if mine then "You" else rival).."   "..spot(recent.from).." → "..spot(recent.to)
+	if recent.capture then
+		return route.."   •   "..(if mine then "Captured their piece" else "Captured your piece").." → IN"
+	end
+	if recent.to==15 then return route.."   •   "..g.pieces[recent.side][16].."/7 home" end
+	if Rules.rosette(recent.to) then return route.."   •   Star! Extra roll" end
+	return route
 end
 
-local function tile(frame,x,y,d,side,pos,legal)
-	local me,g = state.side,state.match.state
+local function hint(g,me,rival,legal)
+	if g.winner then return if g.winner==me then "You win!" else rival.." wins!" end
+	if g.turn~=me then
+		return rival..(if g.roll then " choosing a move  +"..g.roll else " to roll").."   •   Get 7 OUT on exact 15"
+	end
+	if not g.roll then return "Tap ROLL   •   Get 7 OUT on exact 15" end
+	if selected then
+		local to = selected + g.roll
+		if to==15 then return "Tap OUT   •   Exact 15!" end
+		if takes(g,selected) then return "Tap TAKE on "..to.."   •   Send them back to IN" end
+		return "Tap GO on "..to..(if Rules.rosette(to) then "   •   Roll again on a star" else "")
+	end
+	if table.find(legal,15-g.roll) then return "Tap "..(15-g.roll).." to reach OUT   •   Exact 15" end
+	if #legal==1 then
+		local from = legal[1]
+		if from==0 then return "Tap IN to enter on "..g.roll end
+		return "Tap "..from..(if takes(g,from) then " to capture on " else " to move to ")..(from+g.roll)
+	end
+	return if table.find(legal,0) then "Tap a marked piece or IN" else "Tap a marked piece"
+end
+
+local function disk(parent,side,x,y,size)
+	local piece = box(parent,x,y,size,size,colors[side])
+	piece.Name, piece.AnchorPoint = "Piece"..side, Vector2.new(.5,.5)
+	round(piece,100)
+	border(piece,ink,math.max(1,size*.066))
+	local mark = box(piece,0,0,1,1,ink)
+	mark.AnchorPoint,mark.Position,mark.Size = Vector2.new(.5,.5),scale(.5,.5),scale(.31,.31)
+	if side==1 then round(mark,100) else mark.Rotation=45 end
+	return piece
+end
+
+local function tile(frame,x,y,d,side,pos,legal,me,g)
 	local home = pos==0 or pos==15
 	local count = g.pieces[side][pos+1]
 	local owner = if count>0 then side elseif Rules.shared(pos) and g.pieces[3-side][pos+1]>0 then 3-side else nil
 	local active = side==me or Rules.shared(pos)
-	local source = active and table.find(legal,pos)
+	local source = active and table.find(legal,pos)~=nil
 	local dest = active and selected and pos==selected+g.roll
 	local star = Rules.rosette(pos)
 	local bg = if dest then jade elseif star then rgb("23556a") elseif home then ink
 		elseif Rules.shared(pos) then rgb("c59762") else rgb("ead3a9")
 	local click
 	if dest then
-		click = function() action("move",selected) end
+		local from = selected
+		click = function() action("move",from) end
 	elseif source then
 		click = function()
+			-- On fast input, reveal the settled board under the next target.
+			-- A captured counter can still finish its trip back to IN.
+			if flight and flight.move.capture then
+				flight.started = math.min(flight.started,os.clock()-flight.travel)
+			else
+				flight = nil
+			end
 			selected = if selected==pos then nil else pos
 			render()
 		end
@@ -96426,11 +96486,17 @@ local function tile(frame,x,y,d,side,pos,legal)
 	local button = box(frame,x+2,y+2,d-4,d-4,bg,click)
 	local s = d-4
 	round(button,math.floor(s*.14))
-	if dest or source then border(button,if selected==pos then gold else jade,2) end
+	if dest or source then
+		local stroke = border(button,if selected==pos then gold else jade,if dest then 3 else 2)
+		if dest or not selected then table.insert(pulses,stroke) end
+	end
+	local occupant
 	if home then
-		local label = if pos==0 then "IN" else "OUT"
-		text(button,1,1,s-2,s*.35,label,if dest then ink else muted,14)
-		text(button,1,s*.33,s-2,s*.62,tostring(count),if dest then ink else colors[side],25)
+		local goal = pos==15 and side==me
+		local title = if dest then ink elseif source then jade elseif goal then gold else muted
+		text(button,1,1,s-2,s*.43,spot(pos),title,if dest or source then 20 else 15)
+		local detail = if dest then "+1" elseif pos==15 then count.."/7" else tostring(count)
+		text(button,1,s*.43,s-2,s*.51,detail,if dest then ink else colors[side],22)
 	else
 		if star then
 			for i=0,1 do
@@ -96441,66 +96507,133 @@ local function tile(frame,x,y,d,side,pos,legal)
 			jewel.Rotation = 45
 		end
 		if owner then
-			local disk = box(button,s*.16,s*.16,s*.68,s*.68,colors[owner])
-			round(disk,100)
-			border(disk,ink,math.max(1,s*.045))
-			local mark = box(disk,s*.23,s*.23,s*.22,s*.22,ink)
-			if owner==1 then round(mark,100) else mark.Rotation=45 end
+			occupant = disk(button,owner,s*.5,s*.5,s*.68)
 		end
-		if not owner and not star then
+		if not owner and not star and not dest then
 			text(button,0,0,s,s,tostring(pos),ink,17)
 		else
 			text(button,0,0,s*.34,s*.31,tostring(pos),if star then pale else ink,12)
 		end
-		if source then
-			local pip = box(button,s*.69,s*.69,s*.27,s*.27,if selected==pos then gold else jade)
-			round(pip,100)
-			border(pip,ink,1.5)
-		end
 		if dest then
-			local target = text(button,s*.12,s*.28,s*.76,s*.44,if owner then "TAKE" else "GO",ink,14,jade)
-			border(target,ink,1)
+			local target = text(button,s*.08,if owner then s*.56 else s*.3,s*.84,s*.4,if owner then "TAKE" else "GO",jade,16,ink)
+			border(target,jade,1)
+		end
+	end
+	if source then
+		local pip = box(button,s*.72,s*.72,s*.24,s*.24,if selected==pos then gold else jade)
+		round(pip,100)
+		border(pip,ink,1.5)
+	end
+	return {x=x+d/2,y=y+d/2,piece=occupant,source=source}
+end
+
+-- Travel is an input-transparent illustration over the live board. Use the
+-- rendered tile centres so turns, private lanes and rotation share one map.
+local function illustrate(frame,d,lanes)
+	local move,travel = flight.move,flight.travel
+	local route,other = lanes[move.side],3-move.side
+	local hit,home = route[move.to],lanes[other][0]
+	local layer = box(frame,0,0,1,1)
+	layer.Name,layer.Size,layer.ZIndex,layer.Active = "Journey",scale(1,1),2,false
+	local size = (d-4)*.68
+	local victim = if move.capture then disk(layer,other,hit.x,hit.y,size) else nil
+	local mover = disk(layer,move.side,0,0,size)
+	local ring = box(layer,0,0,1,1)
+	ring.AnchorPoint = Vector2.new(.5,.5)
+	round(ring,100)
+	local flash = border(ring,gold,3)
+	local function ripple(tile,t,color)
+		local span = d*(.62+.34*t)
+		ring.Position,ring.Size = px(tile.x,tile.y),px(span,span)
+		flash.Transparency,flash.Color = t,color
+	end
+	drawFlight = function(elapsed)
+		local landed = elapsed>=travel
+		-- Never hide a playable source, even on an immediate extra roll.
+		if hit.piece then hit.piece.Visible = landed or hit.source end
+		mover.Visible = not landed
+		if not landed then
+			local step = elapsed/travel*move.sum
+			local pos = move.from+math.floor(step)
+			local a,b = route[pos],route[pos+1]
+			local t = step%1
+			local lift = math.sin(math.pi*t)
+			local span = size*(1+.14*lift)
+			mover.Position = px(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t-.09*d*lift)
+			mover.Size = px(span,span)
+			ripple(route[move.from],math.min(1,elapsed/.2),colors[move.side])
+		else
+			local since = elapsed-travel
+			ripple(hit,math.min(1,since/.23),gold)
+			if victim then
+				local t = math.clamp(since/.43,0,1)
+				local ease = t*t*(3-2*t)
+				local arc = math.sin(math.pi*t)
+				local span = size*(1+.18*arc-.52*ease)
+				victim.Position = px(hit.x+(home.x-hit.x)*ease,hit.y+(home.y-hit.y)*ease-d*.48*arc)
+				victim.Size, victim.Rotation = px(span,span),-30*arc
+				victim.Visible = t<1
+				if since>=.38 then ripple(home,math.min(1,(since-.38)/.21),colors[other]) end
+			end
+		end
+		if elapsed>=travel+(if victim then .59 else .23) then
+			layer:Destroy()
+			flight,drawFlight = nil,nil
 		end
 	end
 end
 
-local function board(w,h)
-	local me, m = state.side,state.match
+local function board(w,h,view)
+	local me, m = view.side,view.match
 	local g = m.state
-	local turn = g.turn==me
+	local turn = g.turn==me and not g.winner
 	local legal = if turn then Rules.legal(g) else {}
+	if selected and not table.find(legal,selected) then selected=nil end
 	local portrait = h > w*1.4
 	local cols,rows = if portrait then 3 else 8, if portrait then 8 else 3
-	local d = math.floor(math.min((w-22)/cols,(h-126)/rows,92))
+	local line = if h<290 then 14 elseif h<360 then 17 else 23
+	local margin = 98+line*2
+	local d = math.floor(math.min((w-22)/cols,(h-margin-10)/rows,92))
 	d = math.max(20,d)
 	local bw,bh = cols*d,rows*d
 	local width = math.min(w-8,math.max(bw+14,if portrait then 390 else 460))
-	local f = center(width,bh+116,panel)
+	local f = center(width,bh+margin,panel)
 	local nameWidth = (width-128)/2
 	for side=1,2 do
 		local x = if side==1 then 7 else 69+nameWidth
-		local name = if side==me then "YOU" else state.names[side]
-		text(f,x,6,nameWidth,31,name.."   "..g.pieces[side][16].."/7",colors[side],17,if g.turn==side then navy else nil)
+		local name = if side==me then "YOU" else view.names[side]
+		local score = g.pieces[side][16]
+		text(f,x,4,nameWidth,26,name.."   "..score.."/7",colors[side],17,if g.turn==side then navy else nil)
+		local step = nameWidth/7
+		for i=1,7 do
+			local mark = box(f,x+(i-1)*step+1,32,step-2,4,if i<=score then colors[side] else ink)
+			round(mark,2)
+		end
 	end
-	timer = text(f,9+nameWidth,6,56,31,"",muted,16)
-	text(f,width-57,6,50,31,"Leave",pale,13,ink,leave)
+	if not g.winner then
+		timer = text(f,9+nameWidth,6,56,31,"",muted,16)
+		text(f,width-57,6,50,31,"Leave",pale,13,ink,leave)
+	end
 	local x0 = (width-bw)/2
+	local lanes = {{},{}}
 	for row=1,3 do
 		local side = if row==1 then 3-me else me
 		for col=1,8 do
 			local pos = if row==2 then col+4 else Rules.outer[col]
 			local x = if portrait then 3-row else col-1
 			local y = if portrait then col-1 else row-1
-			tile(f,x0+x*d,41+y*d,d,side,pos,legal)
+			local cell = tile(f,x0+x*d,41+y*d,d,side,pos,legal,me,g)
+			lanes[side][pos]=cell
+			if row==2 then lanes[3-side][pos]=cell end
 		end
 	end
+	if flight then illustrate(f,d,lanes) end
 	local y = 44+bh
-	local hint = if not turn then "Their turn" elseif not g.roll then "Your turn"
-		elseif selected then "Tap target "..(if selected+g.roll==15 then "OUT" else tostring(selected+g.roll))
-		else "Tap a glowing piece or IN"
-	local label = if state.cup then "R"..state.cup.round.."/"..state.cup.count else state.label
-	text(f,6,y,width*.58,22,label.."  •  "..hint,if turn then jade else muted,15)
-	text(f,width*.6,y,width*.38,22,info(g),gold,15)
+	local label = if view.cup then "R"..view.cup.round.."/"..view.cup.count else view.label
+	local rival = if view.label=="Training" then "Oracle" else "Rival"
+	text(f,6,y,width-12,line,label.."   /   "..info(g,me,rival),gold,15)
+	text(f,6,y+line,width-12,line,hint(g,me,rival,legal),if turn then jade else pale,16)
+	y += line*2-22
 	local pitch = math.min(49,width*.115)
 	local offset = (width*.52-pitch*4)/2
 	for k=1,4 do
@@ -96511,7 +96644,9 @@ local function board(w,h)
 		local dot = box(die,pitch*.18,pitch*.18,pitch*.22,pitch*.22,if g.dice[k]==1 then ink else navy)
 		round(dot,20)
 	end
-	if turn and not g.roll then
+	if g.winner then
+		text(f,width*.53,y+24,width*.45,41,"7 / 7  OUT",ink,20,gold)
+	elseif turn and not g.roll then
 		text(f,width*.53,y+24,width*.45,41,"ROLL",ink,20,gold,function() action("roll") end)
 	elseif selected then
 		text(f,width*.53,y+24,width*.45,41,"Move  +"..g.roll,ink,19,jade,function() action("move",selected) end)
@@ -96521,16 +96656,20 @@ local function board(w,h)
 end
 
 render = function()
+	table.clear(pulses)
+	drawFlight = nil
 	root:ClearAllChildren()
 	timer,banner,bottom = nil,nil,nil
 	local w,h = root.AbsoluteSize.X,root.AbsoluteSize.Y
 	if w < 100 or h < 100 then return end
 	GuiService.TouchControlsEnabled = not state.session
 	Prompts.Enabled = not state.session
-	if state.session then
+	if finale then
+		board(w,h,finale)
+	elseif state.session then
 		shade()
 		if state.match then
-			board(w,h)
+			board(w,h,state)
 		elseif state.cup then
 			standings(w,h)
 		else
@@ -96555,8 +96694,21 @@ render = function()
 		end)
 		text(f,width*.52,71,width*.45,45,"Leave",ink,17,coral,leave)
 	end
+	if drawFlight then drawFlight(os.clock()-flight.started) end
 	update()
 end
+
+RunService.RenderStepped:Connect(function()
+	if drawFlight then drawFlight(os.clock()-flight.started) end
+	if finale and not flight then
+		finale = nil
+		render()
+	end
+	if #pulses>0 then
+		local alpha = .16+.16*math.sin(os.clock()*5)
+		for _,stroke in pulses do stroke.Transparency = alpha end
+	end
+end)
 
 root:GetPropertyChangedSignal("AbsoluteSize"):Connect(render)
 remote.OnClientEvent:Connect(function(payload)
@@ -96564,9 +96716,32 @@ remote.OnClientEvent:Connect(function(payload)
 	if payload.session ~= state.session or (payload.cup and payload.cup.done) then
 		confirm,help = false,false
 	end
-	local old = state.match
-	if not old or not payload.match or old.id~=payload.match.id or old.revision~=payload.match.revision then
-		selected = nil
+	local old, nextMatch = state.match,payload.match
+	local same = old and nextMatch and old.id==nextMatch.id and state.session==payload.session
+	if same and nextMatch.revision<old.revision then return end
+	if not same or old.revision~=nextMatch.revision then selected=nil end
+
+	-- A finished game immediately sends the lobby/standings too. Preserve just
+	-- the passive winning exit. Joining, leaving or changing games cancels it.
+	if not nextMatch and flight and ((old and old.state.winner) or finale)
+		and (payload.session==state.session or (not state.cup and not payload.session)) then
+		finale = finale or state
+		confirm = false
+	elseif not same then
+		flight,recent,finale = nil,nil,nil
+		local last = nextMatch and nextMatch.state.last
+		if last and last.to then recent = last end
+	elseif nextMatch.revision>old.revision then
+		local last = nextMatch.state.last
+		-- Duplicate broadcasts, resizes and rolls must not restart travel.
+		-- A newer move takes priority; never queue input behind effects.
+		if last.to then
+			recent = last
+			flight = {move=last,started=os.clock(),travel=.09+.13*last.sum}
+		elseif last.pass then
+			recent = nil
+		end
+		if nextMatch.state.winner then confirm=false end
 	end
 	state = payload
 	render()

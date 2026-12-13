@@ -214,12 +214,13 @@ local function act(g,side,id,rev,action,source)
 		counter(g,side,source,false)
 		counter(g,side,state.last.to,true)
 	end
-	if state.winner then
-		finish(g,state.winner,"seven home")
-	else
+	if not state.winner then
 		g.botAt = now() + (if action == "roll" then 1.15 else .9)
-		for _, p in g.players do send(p) end
 	end
+	-- Show the exact winning exit too. Settle immediately; clients never
+	-- acknowledge animations and cannot hold up the table or the Cup.
+	for _, p in g.players do send(p) end
+	if state.winner then finish(g,state.winner,"seven home") end
 end
 
 -- A prompt requests seating, but only a replicated server Seat.Occupant
